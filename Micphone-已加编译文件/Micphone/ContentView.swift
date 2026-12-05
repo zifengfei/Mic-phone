@@ -79,7 +79,7 @@ struct ContentView: View {
                         .foregroundColor(Theme.danger)
                 }
 
-                Text("提示：连上电脑后点麦克风按钮开始说话，再把 App 切到后台或锁屏，仍能持续输入。想停止时回到本页点“停止”。")
+                Text("提示：连上电脑后打开推流开关或点麦克风按钮开始说话，再把 App 切到后台或锁屏，仍能持续输入。关掉推流开关只是停发音频，连接不断开，随时可以再开。")
                     .font(.footnote)
                     .foregroundColor(Theme.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
@@ -259,6 +259,31 @@ struct ContentView: View {
 
     private var talkCard: some View {
         VStack(spacing: 14) {
+            // 推流开关：ON 开始推流，OFF 停止推流（不断开连接、心跳继续，
+            // 随时拨回 ON 就能立即恢复）。与麦克风按钮共用 manager.isTalking，
+            // 两边状态永远一致。连上后默认 OFF，等用户操作。
+            Toggle(isOn: Binding(
+                get: { manager.isTalking },
+                set: { manager.setTalking($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("推流")
+                        .font(.headline)
+                        .foregroundColor(Theme.text)
+                    Text(streamingHint)
+                        .font(.caption)
+                        .foregroundColor(Theme.secondaryText)
+                }
+            }
+            .toggleStyle(.switch)
+            .tint(Theme.primary)
+
+            if manager.talkMode == .pushToTalk {
+                Text("长按模式下：开关 ON 表示持续推流；按住麦克风说话、松手会停止推流，开关同步变 OFF。")
+                    .font(.caption)
+                    .foregroundColor(Theme.secondaryText)
+            }
+
             if manager.talkMode == .pushToTalk {
                 // 长按说话：按住开始，松手结束
                 Circle()
@@ -375,6 +400,15 @@ struct ContentView: View {
         .padding(16)
         .background(Theme.card)
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var streamingHint: String {
+        if manager.isTalking {
+            return (manager.isMuted || manager.peerMuted)
+                ? "推流已开，但已静音，未发送音频"
+                : "正在向电脑发送音频"
+        }
+        return "已停止推流，连接保持，随时可以再开"
     }
 
     private var statusColor: Color {

@@ -178,26 +178,38 @@ final class ConnectionManager: ObservableObject {
     /// 开始说话：恢复采集和推流，给电脑发 "start"（静音中则不发，电脑端
     /// 收到 start 时若被静音会忽略，见协议）。
     func startTalking() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.streaming else { return }
-            guard !self.isTalking else { return }
-            self.isTalking = true
-            if !self.isMuted && !self.peerMuted {
-                self.sendControl(MicphoneWire.controlStart)
-            }
-            self.refreshGate()
-        }
+        DispatchQueue.main.async { [weak self] in self?.applyStartTalking() }
     }
 
     /// 停止说话：暂停采集、保持连接，给电脑发 "stop"。
     func stopTalking() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.streaming else { return }
-            guard self.isTalking else { return }
-            self.isTalking = false
-            self.sendControl(MicphoneWire.controlStop)
-            self.refreshGate()
+        DispatchQueue.main.async { [weak self] in self?.applyStopTalking() }
+    }
+
+    /// 推流开关（ON/OFF）：与麦克风按钮共用 isTalking（单一事实来源）。
+    /// 调用方（Toggle）已在主线程，直接同步改状态，避免 Toggle 出现
+    /// “拨过去又弹回来”的闪烁。ON 走和按钮开始时同一条路径（发 "start"），
+    /// OFF 走同一条停止路径（发 "stop"），不断开连接、不停心跳。
+    func setTalking(_ talking: Bool) {
+        if talking { applyStartTalking() } else { applyStopTalking() }
+    }
+
+    private func applyStartTalking() {
+        guard streaming else { return }
+        guard !isTalking else { return }
+        isTalking = true
+        if !isMuted && !peerMuted {
+            sendControl(MicphoneWire.controlStart)
         }
+        refreshGate()
+    }
+
+    private func applyStopTalking() {
+        guard streaming else { return }
+        guard isTalking else { return }
+        isTalking = false
+        sendControl(MicphoneWire.controlStop)
+        refreshGate()
     }
 
     func toggleTalking() {
