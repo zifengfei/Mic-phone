@@ -39,16 +39,16 @@ jobs:
             -target "$TARGET" \
             -configuration "$CONFIGURATION" \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
             build \
+            CONFIGURATION_BUILD_DIR="$PWD/build/output" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
       - name: 打包成 .ipa
         run: |
-          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)
-          echo "找到 App：$APP_PATH"
+          APP_PATH="build/output/Micphone.app"
+          ls -lh "$APP_PATH"
           mkdir -p Payload
           cp -r "$APP_PATH" Payload/
           zip -r Micphone.ipa Payload
