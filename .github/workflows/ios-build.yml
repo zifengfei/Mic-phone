@@ -1,0 +1,53 @@
+# 不用 Mac 也能编 iOS App：GitHub 云编译配置文件（子文件夹版）
+name: Build iOS App (.ipa)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  PROJECT: Micphone.xcodeproj
+  TARGET: Micphone
+  CONFIGURATION: Release
+
+jobs:
+  build:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: Micphone-已加编译文件
+    steps:
+      - name: 取代码
+        uses: actions/checkout@v4
+
+      - name: 列出 target（确认项目结构）
+        run: xcodebuild -list -project "$PROJECT"
+
+      - name: 编译（不签名，签名那步留给 Sideloadly）
+        run: |
+          xcodebuild -project "$PROJECT" \
+            -target "$TARGET" \
+            -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/Micphone.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: 打包成 .ipa
+        run: |
+          APP_PATH=$(find build/Micphone.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n 1)
+          echo "找到 App：$APP_PATH"
+          mkdir -p Payload
+          cp -r "$APP_PATH" Payload/
+          zip -r Micphone.ipa Payload
+          ls -lh Micphone.ipa
+
+      - name: 上传 .ipa（在 Actions 页面下载）
+        uses: actions/upload-artifact@v4
+        with:
+          name: Micphone-ipa
+          path: Micphone-已加编译文件/Micphone.ipa
+          retention-days: 7
