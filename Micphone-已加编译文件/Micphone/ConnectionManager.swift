@@ -32,7 +32,7 @@ final class ConnectionManager: ObservableObject {
         case connecting = "正在连接…"
         case handshaking = "正在握手…"
         case waitingPairing = "请输入电脑上的配对码"
-        case streaming = "正在推流"
+        case streaming = "已连接"
         case failed = "连接失败"
     }
 
@@ -55,6 +55,18 @@ final class ConnectionManager: ObservableObject {
         TalkMode(rawValue: UserDefaults.standard.string(forKey: "micphone.talkMode") ?? "") ?? .toggle
     }() {
         didSet { UserDefaults.standard.set(talkMode.rawValue, forKey: "micphone.talkMode") }
+    }
+    /// 麦克风音量（I13）：0.5–2.0 倍，默认 1.0，UserDefaults 持久化；
+    /// 每次改动都同步给 AudioCapture（发包前乘增益，见 AudioCapture.micGain）。
+    /// float(forKey:) 未存过时返回 0，0 不在合法范围里，当作未设置、取默认 1.0。
+    @Published var micGain: Float = {
+        let saved = UserDefaults.standard.float(forKey: "micphone.micGain")
+        return saved == 0 ? 1.0 : min(2.0, max(0.5, saved))
+    }() {
+        didSet {
+            UserDefaults.standard.set(micGain, forKey: "micphone.micGain")
+            capture.micGain = micGain
+        }
     }
     /// UDP 发现结果（I4）
     @Published private(set) var discoveredPeers: [DiscoveredPeer] = []
@@ -98,6 +110,8 @@ final class ConnectionManager: ObservableObject {
         capture.onFrame = { [weak self] payload in
             self?.sendAudio(payload)
         }
+        // I13：didSet 在初始化时不触发，这里把读到的持久化音量推给采集层
+        capture.micGain = micGain
         capture.onLevel = { [weak self] value in
             DispatchQueue.main.async { self?.level = value }
         }
@@ -128,6 +142,8 @@ final class ConnectionManager: ObservableObject {
         reconnectWork?.cancel()
         reconnectWork = nil
         streaming = false
+        // 手动断开后清掉旧的“没找到电脑”提示，避免残留到下次打开界面
+        hasSearched = false
         isTalking = false
         isMuted = false
         peerMuted = false
@@ -186,10 +202,10 @@ final class ConnectionManager: ObservableObject {
         DispatchQueue.main.async { [weak self] in self?.applyStopTalking() }
     }
 
-    /// 推流开关（ON/OFF）：与麦克风按钮共用 isTalking（单一事实来源）。
-    /// 调用方（Toggle）已在主线程，直接同步改状态，避免 Toggle 出现
-    /// “拨过去又弹回来”的闪烁。ON 走和按钮开始时同一条路径（发 "start"），
-    /// OFF 走同一条停止路径（发 "stop"），不断开连接、不停心跳。
+    /// 统一的说话状态入口：与麦克风按钮共用 isTalking（单一事实来源）。
+    /// 开始走和按钮开始时同一条路径（发 "start"），停止走同一条停止路径
+    /// （发 "stop"），不断开连接、不停心跳。调用方已在主线程，直接同步改
+    /// 状态，避免界面出现“拨过去又弹回来”的闪烁。
     func setTalking(_ talking: Bool) {
         if talking { applyStartTalking() } else { applyStopTalking() }
     }
@@ -231,6 +247,8 @@ final class ConnectionManager: ObservableObject {
 
     /// 往 47801 发 "MICPHONE_DISCOVER" 广播，收电脑端回复并列出。
     /// 用 BSD socket（NWConnection 不便发局域网广播），2.5 秒收包窗口。
+    /// 搜不到时不直接报失败：先试已保存的地址（上次连过的电脑），
+    /// 实在连不上才显示“没找到电脑”（见 finishDiscovery）。
     func discoverPeers() {
         guard !isDiscovering else { return }
         DispatchQueue.main.async {
@@ -242,8 +260,7 @@ final class ConnectionManager: ObservableObject {
             let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard sock >= 0 else {
                 DispatchQueue.main.async {
-                    self?.isDiscovering = false
-                    self?.hasSearched = true
+                    self?.finishDiscovery(found: [])
                 }
                 return
             }
@@ -296,11 +313,29 @@ final class ConnectionManager: ObservableObject {
             }
 
             DispatchQueue.main.async {
-                self?.discoveredPeers = found
-                self?.isDiscovering = false
-                self?.hasSearched = true
+                self?.finishDiscovery(found: found)
             }
         }
+    }
+
+    /// 发现收尾（主线程调用）。状态只有一个来源：连接状态看 phase，
+    /// 搜索结果看 discoveredPeers / hasSearched，且“没找到电脑”只在
+    /// 未连接时显示（ContentView 里也按 phase 再 gate 一次）。
+    /// 没搜到电脑时先试已保存的地址，试过还连不上才报失败。
+    private func finishDiscovery(found: [DiscoveredPeer]) {
+        discoveredPeers = found
+        isDiscovering = false
+        hasSearched = true
+        guard found.isEmpty else { return }
+        // 已在连接/已连上时不重复尝试，避免把现有连接顶掉
+        guard phase == .idle || phase == .failed else { return }
+        let savedHost = (UserDefaults.standard.string(forKey: "micphone.host") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !savedHost.isEmpty else { return }
+        let savedPort = UInt16(UserDefaults.standard.string(forKey: "micphone.port") ?? "")
+            ?? MicphoneWire.defaultPort
+        detail = "局域网没搜到电脑，正在试上次保存的地址 \(savedHost)…"
+        connect(host: savedHost, port: savedPort)
     }
 
     // MARK: - 连接流程
@@ -428,6 +463,8 @@ final class ConnectionManager: ObservableObject {
             self.peerMuted = false
             self.isMuted = false
             self.isTalking = false
+            // 连上就清掉“没找到电脑”提示：搜索失败与已连接不再同时出现
+            self.hasSearched = false
         }
 
         do {

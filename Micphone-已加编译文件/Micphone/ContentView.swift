@@ -79,7 +79,7 @@ struct ContentView: View {
                         .foregroundColor(Theme.danger)
                 }
 
-                Text("提示：连上电脑后打开推流开关或点麦克风按钮开始说话，再把 App 切到后台或锁屏，仍能持续输入。关掉推流开关只是停发音频，连接不断开，随时可以再开。")
+                Text("提示：连上电脑后点麦克风按钮开始说话（长按模式下按住说话、松手停止），再把 App 切到后台或锁屏，仍能持续输入。停止说话只是停发音频，连接不断开，随时可以再说。")
                     .font(.footnote)
                     .foregroundColor(Theme.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
@@ -106,7 +106,8 @@ struct ContentView: View {
 
     private var connectionCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // 一键连接：先搜局域网，点一下就连；搜不到再手输 IP
+            // 一键连接：先搜局域网，点一下就连；搜不到先试上次保存的地址，
+            // 再不行展开下方手动输入
             Button {
                 manager.discoverPeers()
             } label: {
@@ -142,32 +143,41 @@ struct ContentView: View {
                         .padding(.vertical, 4)
                     }
                 }
-            } else if manager.hasSearched && !manager.isDiscovering {
-                Text("没找到电脑：请确认电脑端 Micphone 已打开，且手机和电脑在同一个 Wi-Fi 下，再点一次搜索；也可以下面手输 IP。")
+            } else if manager.hasSearched && !manager.isDiscovering
+                        && (manager.phase == .idle || manager.phase == .failed) {
+                // 只在未连接时显示：连上后 ConnectionManager 会清掉
+                // hasSearched，这里再按 phase gate 一次，两者不再同时出现
+                Text("没找到电脑：请确认电脑端 Micphone 已打开，且手机和电脑在同一个 Wi-Fi 下，再点一次搜索；也可以展开下方“手动输入电脑 IP”填写。")
                     .font(.footnote)
                     .foregroundColor(Theme.secondaryText)
             }
 
-            HStack {
-                Text("电脑地址")
-                    .foregroundColor(Theme.text)
-                    .frame(width: 76, alignment: .leading)
-                TextField("例如 192.168.1.10", text: $host)
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.decimalPad)
-                    .autocorrectionDisabled()
+            // 手动输入 IP/端口：藏进折叠区，不占主界面；搜索不到、或电脑
+            // 不在同一局域网时才用。填好后点“连接电脑”即连，并保存为
+            // 下次搜索不到时的兜底地址。
+            DisclosureGroup("手动输入电脑 IP（搜索不到时用）") {
+                HStack {
+                    Text("电脑地址")
+                        .foregroundColor(Theme.text)
+                        .frame(width: 76, alignment: .leading)
+                    TextField("例如 192.168.1.10", text: $host)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.decimalPad)
+                        .autocorrectionDisabled()
+                }
+                HStack {
+                    Text("端口")
+                        .foregroundColor(Theme.text)
+                        .frame(width: 76, alignment: .leading)
+                    TextField("47800", text: $port)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.numberPad)
+                        .frame(width: 110)
+                    Spacer()
+                }
             }
-
-            HStack {
-                Text("端口")
-                    .foregroundColor(Theme.text)
-                    .frame(width: 76, alignment: .leading)
-                TextField("47800", text: $port)
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.numberPad)
-                    .frame(width: 110)
-                Spacer()
-            }
+            .font(.subheadline)
+            .foregroundColor(Theme.secondaryText)
 
             HStack(spacing: 12) {
                 if manager.phase == .streaming || manager.phase == .connecting
@@ -175,7 +185,7 @@ struct ContentView: View {
                     Button(role: .destructive) {
                         manager.disconnect()
                     } label: {
-                        Label("停止", systemImage: "stop.fill")
+                        Label("断开连接", systemImage: "stop.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -186,7 +196,7 @@ struct ContentView: View {
                         UserDefaults.standard.set(host, forKey: "micphone.host")
                         manager.connect(host: host, port: UInt16(port) ?? 47800)
                     } label: {
-                        Label(manager.phase == .failed ? "重新连接" : "开始推流",
+                        Label(manager.phase == .failed ? "重新连接" : "连接电脑",
                               systemImage: "mic.fill")
                             .frame(maxWidth: .infinity)
                     }
@@ -259,30 +269,9 @@ struct ContentView: View {
 
     private var talkCard: some View {
         VStack(spacing: 14) {
-            // 推流开关：ON 开始推流，OFF 停止推流（不断开连接、心跳继续，
-            // 随时拨回 ON 就能立即恢复）。与麦克风按钮共用 manager.isTalking，
-            // 两边状态永远一致。连上后默认 OFF，等用户操作。
-            Toggle(isOn: Binding(
-                get: { manager.isTalking },
-                set: { manager.setTalking($0) }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("推流")
-                        .font(.headline)
-                        .foregroundColor(Theme.text)
-                    Text(streamingHint)
-                        .font(.caption)
-                        .foregroundColor(Theme.secondaryText)
-                }
-            }
-            .toggleStyle(.switch)
-            .tint(Theme.primary)
-
-            if manager.talkMode == .pushToTalk {
-                Text("长按模式下：开关 ON 表示持续推流；按住麦克风说话、松手会停止推流，开关同步变 OFF。")
-                    .font(.caption)
-                    .foregroundColor(Theme.secondaryText)
-            }
+            // 推流只由下面的麦克风按钮控制（点按切换 / 长按说话），不再另设
+            // 开关：说话状态只有一个来源 manager.isTalking，按钮、静音、
+            // 电脑端控制消息都读它/改它，不会再出现开关与按钮打架。
 
             if manager.talkMode == .pushToTalk {
                 // 长按说话：按住开始，松手结束
@@ -391,6 +380,23 @@ struct ContentView: View {
                 }
             }
             .frame(height: 14)
+            // I13：麦克风音量（0.5–2 倍，默认 1.0 倍）：滑块只放大发往电脑的
+            // 声音，电平表显示放大后的实际发送电平；设置存 UserDefaults，
+            // 下次打开 App 还在。
+            HStack(spacing: 10) {
+                Text("麦克风音量")
+                    .font(.subheadline)
+                    .foregroundColor(Theme.text)
+                Slider(value: $manager.micGain, in: 0.5...2.0, step: 0.05)
+                    .tint(Theme.primary)
+                Text("\(Int((manager.micGain * 100).rounded()))%")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundColor(Theme.text)
+                    .frame(width: 48, alignment: .trailing)
+            }
+            Text("只放大发往电脑的声音（0.5–2 倍），电平表显示放大后的实际发送电平；设置会保存，下次打开还在。")
+                .font(.footnote)
+                .foregroundColor(Theme.secondaryText)
             if manager.interrupted {
                 Text("系统正在占用麦克风（来电或 Siri），通话结束后会自动恢复")
                     .font(.footnote)
@@ -400,15 +406,6 @@ struct ContentView: View {
         .padding(16)
         .background(Theme.card)
         .clipShape(RoundedRectangle(cornerRadius: 14))
-    }
-
-    private var streamingHint: String {
-        if manager.isTalking {
-            return (manager.isMuted || manager.peerMuted)
-                ? "推流已开，但已静音，未发送音频"
-                : "正在向电脑发送音频"
-        }
-        return "已停止推流，连接保持，随时可以再开"
     }
 
     private var statusColor: Color {

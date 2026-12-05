@@ -39,6 +39,15 @@ final class AudioCapture {
     var onInterruption: ((Bool) -> Void)?
     var onRouteChange: (() -> Void)?
 
+    /// 麦克风增益（I13）：0.5–2.0 倍，默认 1.0。发包前对 PCM 帧做乘法，
+    /// 帧格式（16kHz 单声道 Int16、20ms）不变，电脑端不用改。
+    /// 音频 tap 回调与主线程都可能读写，用同一把锁保护。
+    private var _micGain: Float = 1.0
+    var micGain: Float {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _micGain }
+        set { stateLock.lock(); _micGain = min(2.0, max(0.5, newValue)); stateLock.unlock() }
+    }
+
     init() {
         NotificationCenter.default.addObserver(self,
                                                selector: #selector(handleInterruption(_:)),
@@ -135,9 +144,13 @@ final class AudioCapture {
 
         let count = Int(out.frameLength)
         var energy: Float = 0
+        // I13：先乘增益、再算电平——电平表显示增益后的实际发送电平。
+        // 增益只作用于待发帧里的采样值，帧格式/采样率/声道都不变。
+        let gain = micGain
         pending.reserveCapacity(pending.count + count)
         for i in 0..<count {
-            let sample = channel[i]
+            let amplified = max(-32768, min(32767, Float(channel[i]) * gain))
+            let sample = Int16(amplified)
             pending.append(sample)
             energy += abs(Float(sample) / 32768.0)
         }
