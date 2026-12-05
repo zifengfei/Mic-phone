@@ -1,0 +1,28 @@
+# Micphone 装到 iPhone 上：上传步骤（先看这个）
+
+2026-12-05 给邓飞准备的。免费 Apple ID 就能用，不用交 99 美元年费。
+编译文件已经放进项目里了（.github/workflows/ios-build.yml），不用再改。
+
+## 1. 把这个文件夹传到 GitHub
+- 解压这个压缩包，得到一个文件夹，里面有 Micphone.xcodeproj、Micphone 文件夹、.github 文件夹。
+- 去 GitHub 新建一个仓库，选 Public。
+- 把整个文件夹拖到 GitHub 仓库页面的上传区（Add file → Upload files），等传完。
+  注意：.github 是个隐藏文件夹，拖文件夹时它也会一起传上去。传完后在仓库里确认能看到 .github 这个文件夹。
+- 如果拖完发现没有 .github：点 Add file → Create new file，文件名那儿输入 .github/workflows/ios-build.yml，把 ios-build.yml 的内容粘贴进去，提交。
+
+## 2. 等 GitHub 编完，下载 .ipa
+- 传完代码，GitHub 就会自动开始编，十分钟左右。
+- 仓库页面点顶部“操作”（Actions）→ 左边点 Build iOS App (.ipa) → 点最新那次运行。
+- 等它出现绿色对勾，页面拉到最底下“工件”里下载 Micphone-ipa，解压出来就是 Micphone.ipa。
+
+## 3. Windows 上用 Sideloadly 装到手机
+- 电脑上装 Sideloadly，再装 iTunes：一定要去苹果官网下载的版本，别装微软商店里的，商店版缺驱动，Sideloadly 会认不到手机。
+- 手机连电脑，打开 Sideloadly，把 Micphone.ipa 拖进去，输你的 Apple ID 点开始。
+- 登录时会弹验证码框，把手机上收到的 6 位数输进去就行。爱思助手过不了双重验证是它自己的老毛病，Sideloadly 没这个问题。
+- 装好后点一下刚装的 App，系统会提示需要开发者模式，按提示去“设置 → 隐私与安全”拉到最底下打开，手机会重启一次。
+- 重启后再去“设置 → 通用 → VPN 与设备管理”，点你的 Apple ID，点信任。App 就能打开了。
+
+## 注意
+- 免费 Apple ID 签出来的 App 只能用 7 天，到期打不开的话，重新拖一次 .ipa 装一遍就行。
+- 顺序别反了：先装 App，开发者模式的开关才会出现。
+- GitHub 免费账号每月 2000 分钟额度，Mac 机器按 10 倍算，编一次大概花 50–100 分钟额度，一个月编二三十次没问题。
