@@ -1,25 +1,18 @@
 # 不用 Mac 也能编 iOS App：GitHub 云编译配置文件（子文件夹版）
-# 用法：把这个文件放进仓库根目录，路径必须是 .github/workflows/ios-build.yml
 # 项目文件在 Micphone-已加编译文件 子文件夹里，所以编译步骤都在那个文件夹里跑。
-# 每次一传代码，云上的 Mac 就会自动编出 .ipa，下载下来用 Sideloadly 装到 iPhone 上。
-#
-# 已按 Micphone 项目改好：
-#   PROJECT：Micphone.xcodeproj
-#   TARGET：Micphone（直接按 target 编，不用 scheme，因为这个项目没有共享 scheme）
-# 不用再改任何地方。以后更新代码时，记得把新代码传进 Micphone-已加编译文件 这个文件夹里，别传到仓库根目录。
-
+# 每次一传代码，云上的 Mac 就会自动编出 .ipa，并发布到 Releases，直接点链接下载。
+# 注意：这是未签名包，装到 iPhone 上需要用 Sideloadly / AltStore 用自己的 Apple ID 重签。
 name: Build iOS App (.ipa)
-
 on:
   push:
     branches: [main, master]
   workflow_dispatch:
-
 env:
   PROJECT: Micphone.xcodeproj
   TARGET: Micphone
   CONFIGURATION: Release
-
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: macos-latest
@@ -29,10 +22,8 @@ jobs:
     steps:
       - name: 取代码
         uses: actions/checkout@v4
-
       - name: 列出 target（确认项目结构）
         run: xcodebuild -list -project "$PROJECT"
-
       - name: 编译（不签名，签名那步留给 Sideloadly）
         run: |
           xcodebuild -project "$PROJECT" \
@@ -44,7 +35,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
-
       - name: 打包成 .ipa
         run: |
           APP_PATH="build/output/Micphone.app"
@@ -53,10 +43,19 @@ jobs:
           cp -r "$APP_PATH" Payload/
           zip -r Micphone.ipa Payload
           ls -lh Micphone.ipa
-
       - name: 上传 .ipa（在 Actions 页面下载）
         uses: actions/upload-artifact@v4
         with:
           name: Micphone-ipa
           path: Micphone-已加编译文件/Micphone.ipa
           retention-days: 7
+      - name: 发布到 Releases（免登录直接下载）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.${{ github.run_number }}
+          name: Micphone 2.0 (build ${{ github.run_number }})
+          body: |
+            自动构建产物（未签名 .ipa）。
+            安装方法：下载后用 Sideloadly 或 AltStore 用自己的 Apple ID 重签安装。
+          files: Micphone-已加编译文件/Micphone.ipa
+          make_latest: true
