@@ -1,4 +1,13 @@
 # 不用 Mac 也能编 iOS App：GitHub 云编译配置文件（子文件夹版）
+# 用法：把这个文件放进仓库根目录，路径必须是 .github/workflows/ios-build.yml
+# 项目文件在 Micphone-已加编译文件 子文件夹里，所以编译步骤都在那个文件夹里跑。
+# 每次一传代码，云上的 Mac 就会自动编出 .ipa，下载下来用 Sideloadly 装到 iPhone 上。
+#
+# 已按 Micphone 项目改好：
+#   PROJECT：Micphone.xcodeproj
+#   TARGET：Micphone（直接按 target 编，不用 scheme，因为这个项目没有共享 scheme）
+# 不用再改任何地方。以后更新代码时，记得把新代码传进 Micphone-已加编译文件 这个文件夹里，别传到仓库根目录。
+
 name: Build iOS App (.ipa)
 
 on:
@@ -30,15 +39,15 @@ jobs:
             -target "$TARGET" \
             -configuration "$CONFIGURATION" \
             -destination 'generic/platform=iOS' \
-            -archivePath build/Micphone.xcarchive \
-            archive \
+            -derivedDataPath build/DerivedData \
+            build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY=""
 
       - name: 打包成 .ipa
         run: |
-          APP_PATH=$(find build/Micphone.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n 1)
+          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)
           echo "找到 App：$APP_PATH"
           mkdir -p Payload
           cp -r "$APP_PATH" Payload/
