@@ -10,6 +10,15 @@ enum MicphoneWire {
     static let frameHeartbeat: UInt8 = 0x11
     static let frameControl: UInt8 = 0x12
 
+    /// 控制消息（FrameControl 0x12，UTF-8 文本，两端同一套字符串，大小写敏感）
+    static let controlMute = "mute"
+    static let controlUnmute = "unmute"
+    static let controlStart = "start"
+    static let controlStop = "stop"
+
+    /// UDP 发现广播内容（发往 47801）
+    static let discoveryMessage = "MICPHONE_DISCOVER"
+
     /// 长度前缀（4 字节大端）
     static func wrap(_ payload: Data) -> Data {
         var out = Data(capacity: 4 + payload.count)

@@ -19,6 +19,20 @@ final class AudioCapture {
     private var sequence: UInt32 = 0
     private var running = false
 
+    /// 暂停采集/推流（静音、未说话、对方静音时用）：引擎保持运行，只丢弃
+    /// 到达的音频缓冲，不断开会话、不重建引擎，恢复时无启动延迟。
+    /// 音频 tap 回调与主线程/网络线程都可能读写，用锁保护。
+    private let stateLock = NSLock()
+    private var _suspended = false
+    var isSuspended: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return _suspended
+    }
+    func setSuspended(_ suspended: Bool) {
+        stateLock.lock(); _suspended = suspended; stateLock.unlock()
+        if suspended { onLevel?(0) }
+    }
+
     var onFrame: ((Data) -> Void)?
     var onLevel: ((Float) -> Void)?
     /// 系统中断开始/结束（来电、Siri 等）
@@ -48,8 +62,10 @@ final class AudioCapture {
         guard !running else { return }
 
         let session = AVAudioSession.sharedInstance()
-        // 纯录音场景用 .record，配合后台音频能力即可锁屏持续采集
-        try session.setCategory(.record, mode: .default, options: [.allowBluetooth])
+        // v2：.playAndRecord + .voiceChat，苹果自带降噪和回声消除。
+        // 采样率/帧长不变：转换器仍输出 16kHz 单声道 Int16、20ms 一帧。
+        try session.setCategory(.playAndRecord, mode: .voiceChat,
+                                options: [.allowBluetooth, .mixWithOthers])
         try session.setActive(true, options: [])
 
         let input = engine.inputNode
@@ -79,6 +95,7 @@ final class AudioCapture {
     func stop() {
         guard running else { return }
         running = false
+        setSuspended(false)
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         pending.removeAll()
@@ -96,7 +113,7 @@ final class AudioCapture {
     // MARK: - 内部
 
     private func process(_ buffer: AVAudioPCMBuffer) {
-        guard running, let converter else { return }
+        guard running, !isSuspended, let converter else { return }
 
         let ratio = AudioCapture.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 128

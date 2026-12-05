@@ -1,8 +1,30 @@
 import Foundation
 import Network
 import Combine
+import Darwin
 
-/// 负责 TCP 连接、握手鉴权、加密推流、断线重连。
+/// 麦克风按钮的两种说话方式（设置里切换，UserDefaults 持久化）
+enum TalkMode: String, CaseIterable {
+    case toggle = "toggle"      // 单击切换：点一下开始，再点一下停止
+    case pushToTalk = "push"    // 长按说话：按住开始，松手结束
+    var title: String {
+        switch self {
+        case .toggle: return "点按切换"
+        case .pushToTalk: return "长按说话"
+        }
+    }
+}
+
+/// UDP 发现找到的一台电脑
+struct DiscoveredPeer: Identifiable, Hashable {
+    var id: String { host }
+    let serverName: String
+    let deviceName: String
+    let host: String
+    let port: UInt16
+}
+
+/// 负责 TCP 连接、握手鉴权、加密推流、断线重连、控制消息、UDP 发现。
 final class ConnectionManager: ObservableObject {
 
     enum Phase: String {
@@ -21,6 +43,26 @@ final class ConnectionManager: ObservableObject {
     @Published private(set) var pairingNeeded = false
     @Published private(set) var interrupted = false
 
+    // MARK: v2 状态
+    /// 本机静音（I1）：只停发音频帧，不断连接，已发 "mute" 通知电脑
+    @Published private(set) var isMuted = false
+    /// 电脑端静音（收到 "mute"）：同样只停发音频帧，保持连接和心跳
+    @Published private(set) var peerMuted = false
+    /// 是否正在说话（I6）：长按按住 / 单击开始后为 true，松手 / 再点一下后为 false
+    @Published private(set) var isTalking = false
+    /// 说话方式，设置里切换
+    @Published var talkMode: TalkMode = {
+        TalkMode(rawValue: UserDefaults.standard.string(forKey: "micphone.talkMode") ?? "") ?? .toggle
+    }() {
+        didSet { UserDefaults.standard.set(talkMode.rawValue, forKey: "micphone.talkMode") }
+    }
+    /// UDP 发现结果（I4）
+    @Published private(set) var discoveredPeers: [DiscoveredPeer] = []
+    @Published private(set) var isDiscovering = false
+    @Published private(set) var hasSearched = false
+    /// Info.plist 里 UIBackgroundModes 是否含 audio（I7，启动时核对一次）
+    @Published private(set) var backgroundAudioEnabled = false
+
     private var connection: NWConnection?
     private let reader = FrameReader()
     private var channel: SecureChannel?
@@ -32,13 +74,27 @@ final class ConnectionManager: ObservableObject {
     private var port: UInt16 = MicphoneWire.defaultPort
     private var pendingPairing = false
     private var manuallyStopped = true
+    /// 是否已进入推流（与 phase 分开的同步标志，供音频线程的发送门控用）
+    private var streaming = false
     private var reconnectAttempt = 0
     private var reconnectWork: DispatchWorkItem?
-    private var heartbeatTimer: Timer?
+    /// 心跳用 DispatchSourceTimer（放后台队列；Timer.scheduledTimer 依赖主
+    /// RunLoop，锁屏后容易漂移）——I7
+    private var heartbeatTimer: DispatchSourceTimer?
+    /// 自动重连上限：超过就停下来，显示“已断开，点按重连”，等用户手动重连
+    private let maxReconnectAttempts = 5
 
     private let queue = DispatchQueue(label: "com.micphone.network")
 
     init() {
+        // I7：启动时核对一次后台音频配置是否真的进了 bundle
+        if let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] {
+            backgroundAudioEnabled = modes.contains("audio")
+            print("[Micphone] UIBackgroundModes = \(modes)")
+        } else {
+            backgroundAudioEnabled = false
+            print("[Micphone] 警告：Info.plist 里没有 UIBackgroundModes，后台音频可能失效")
+        }
         capture.onFrame = { [weak self] payload in
             self?.sendAudio(payload)
         }
@@ -71,6 +127,10 @@ final class ConnectionManager: ObservableObject {
         manuallyStopped = true
         reconnectWork?.cancel()
         reconnectWork = nil
+        streaming = false
+        isTalking = false
+        isMuted = false
+        peerMuted = false
         stopStreaming()
         connection?.cancel()
         connection = nil
@@ -97,6 +157,138 @@ final class ConnectionManager: ObservableObject {
             "proof": proof.base64EncodedString()
         ])
         update(.handshaking, "正在校验配对码…")
+    }
+
+    // MARK: - 静音 / 说话（I1、I6）
+
+    /// 本机静音开关：只停发音频帧、不断连接；发 "mute" / "unmute" 通知电脑。
+    func setMuted(_ muted: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.streaming else { return }
+            guard self.isMuted != muted else { return }
+            self.isMuted = muted
+            self.sendControl(muted ? MicphoneWire.controlMute : MicphoneWire.controlUnmute)
+            self.detail = muted ? "已静音：不断开连接，不发送音频，已通知电脑" : "已取消静音"
+            self.refreshGate()
+        }
+    }
+
+    func toggleMute() { setMuted(!isMuted) }
+
+    /// 开始说话：恢复采集和推流，给电脑发 "start"（静音中则不发，电脑端
+    /// 收到 start 时若被静音会忽略，见协议）。
+    func startTalking() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.streaming else { return }
+            guard !self.isTalking else { return }
+            self.isTalking = true
+            if !self.isMuted && !self.peerMuted {
+                self.sendControl(MicphoneWire.controlStart)
+            }
+            self.refreshGate()
+        }
+    }
+
+    /// 停止说话：暂停采集、保持连接，给电脑发 "stop"。
+    func stopTalking() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.streaming else { return }
+            guard self.isTalking else { return }
+            self.isTalking = false
+            self.sendControl(MicphoneWire.controlStop)
+            self.refreshGate()
+        }
+    }
+
+    func toggleTalking() {
+        if isTalking { stopTalking() } else { startTalking() }
+    }
+
+    /// 采集门控：未推流 / 本机静音 / 电脑端静音 / 未在说话，任一成立就
+    /// 暂停采集（引擎保持运行，恢复无延迟），否则恢复采集。
+    private func refreshGate() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let suspended = !self.streaming || self.isMuted || self.peerMuted || !self.isTalking
+            self.capture.setSuspended(suspended)
+            if suspended { self.level = 0 }
+        }
+    }
+
+    // MARK: - UDP 发现（I4）
+
+    /// 往 47801 发 "MICPHONE_DISCOVER" 广播，收电脑端回复并列出。
+    /// 用 BSD socket（NWConnection 不便发局域网广播），2.5 秒收包窗口。
+    func discoverPeers() {
+        guard !isDiscovering else { return }
+        DispatchQueue.main.async {
+            self.isDiscovering = true
+            self.discoveredPeers = []
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var found: [DiscoveredPeer] = []
+            let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard sock >= 0 else {
+                DispatchQueue.main.async {
+                    self?.isDiscovering = false
+                    self?.hasSearched = true
+                }
+                return
+            }
+            defer { close(sock) }
+
+            var broadcast: Int32 = 1
+            setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcast,
+                       socklen_t(MemoryLayout<Int32>.size))
+            var timeout = timeval(tv_sec: 2, tv_usec: 500_000)
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                       socklen_t(MemoryLayout<timeval>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = MicphoneWire.discoveryPort.bigEndian
+            addr.sin_addr.s_addr = inet_addr("255.255.255.255")
+
+            let message = Data(MicphoneWire.discoveryMessage.utf8)
+            message.withUnsafeBytes { raw in
+                var target = addr
+                withUnsafePointer(to: &target) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        _ = sendto(sock, raw.baseAddress, message.count, 0,
+                                   sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+
+            var buffer = [UInt8](repeating: 0, count: 2048)
+            while true {
+                var from = sockaddr_in()
+                var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let count = withUnsafeMutablePointer(to: &from) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        recvfrom(sock, &buffer, buffer.count, 0, sa, &fromLen)
+                    }
+                }
+                if count <= 0 { break }  // 超时：收包窗口结束
+                let ip = String(cString: inet_ntoa(from.sin_addr))
+                let data = Data(buffer.prefix(count))
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      json["type"] as? String == "discover" else { continue }
+                let peer = DiscoveredPeer(
+                    serverName: json["serverName"] as? String ?? ip,
+                    deviceName: json["deviceName"] as? String ?? "",
+                    host: ip,
+                    port: (json["port"] as? NSNumber)?.uint16Value ?? MicphoneWire.defaultPort)
+                if !found.contains(peer) { found.append(peer) }
+            }
+
+            DispatchQueue.main.async {
+                self?.discoveredPeers = found
+                self?.isDiscovering = false
+                self?.hasSearched = true
+            }
+        }
     }
 
     // MARK: - 连接流程
@@ -218,6 +410,13 @@ final class ConnectionManager: ObservableObject {
                                            token: token)
         channel = SecureChannel(c2s: keys.c2s, s2c: keys.s2c, isServer: false)
         reconnectAttempt = 0
+        streaming = true
+        // 新连接默认：未静音、未说话——用户点麦克风按钮（或长按）才开始推流
+        DispatchQueue.main.async {
+            self.peerMuted = false
+            self.isMuted = false
+            self.isTalking = false
+        }
 
         do {
             try capture.start()
@@ -227,22 +426,37 @@ final class ConnectionManager: ObservableObject {
         }
 
         update(.streaming, "已连接 \(host)，锁屏后仍会继续传输")
+        refreshGate()
         startHeartbeat()
     }
 
+    // MARK: - 心跳（I7：DispatchSourceTimer，后台队列）
+
     private func startHeartbeat() {
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        stopHeartbeat()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 2, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
             guard let self, let channel = self.channel, let conn = self.connection else { return }
             do {
                 let frame = try channel.seal(type: MicphoneWire.frameHeartbeat, payload: Data())
                 conn.send(content: frame, completion: .contentProcessed { _ in })
             } catch { }
         }
+        timer.resume()
+        heartbeatTimer = timer
+    }
+
+    private func stopHeartbeat() {
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
     }
 
     private func sendAudio(_ payload: Data) {
-        guard let channel, let conn = connection else { return }
+        // 发送门控：静音（本机/电脑端任一）或未在说话时，只停发音频帧，
+        // 不断连接、不停心跳。v1 是连上就一直发，v2 按说话状态发。
+        guard streaming, !isMuted, !peerMuted, isTalking,
+              let channel, let conn = connection else { return }
         do {
             let frame = try channel.seal(type: MicphoneWire.frameAudio, payload: payload)
             conn.send(content: frame, completion: .contentProcessed { [weak self] error in
@@ -253,6 +467,46 @@ final class ConnectionManager: ObservableObject {
                 }
             })
         } catch { }
+    }
+
+    /// 发控制消息（FrameControl 0x12，UTF-8 文本，两端同一套字符串）
+    private func sendControl(_ text: String) {
+        guard streaming, let channel, let conn = connection else { return }
+        do {
+            let frame = try channel.seal(type: MicphoneWire.frameControl,
+                                         payload: Data(text.utf8))
+            conn.send(content: frame, completion: .contentProcessed { _ in })
+        } catch { }
+    }
+
+    /// 收电脑端控制消息（与收音频帧同一条接收循环，不另起一套）
+    private func handleControl(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            switch text {
+            case MicphoneWire.controlMute:
+                // 电脑端静音：停发音频帧，保持连接和心跳
+                self.peerMuted = true
+                self.detail = "电脑端已静音：已停发音频，连接保持"
+                self.refreshGate()
+            case MicphoneWire.controlUnmute:
+                self.peerMuted = false
+                self.detail = "电脑端已取消静音"
+                self.refreshGate()
+            case MicphoneWire.controlStart:
+                // 电脑端要求开始说话：开始/恢复采集和推流
+                self.isTalking = true
+                self.detail = "电脑端要求开始说话"
+                self.refreshGate()
+            case MicphoneWire.controlStop:
+                // 电脑端要求停止说话：暂停采集，保持连接
+                self.isTalking = false
+                self.detail = "电脑端要求停止说话，连接保持"
+                self.refreshGate()
+            default:
+                self.detail = "收到未知控制消息：\(text)"
+            }
+        }
     }
 
     // MARK: - 收流
@@ -295,7 +549,7 @@ final class ConnectionManager: ObservableObject {
                 break
             case MicphoneWire.frameControl:
                 if let text = String(data: decoded.payload, encoding: .utf8) {
-                    update(phase, text)
+                    handleControl(text)
                 }
             default:
                 break
@@ -319,6 +573,7 @@ final class ConnectionManager: ObservableObject {
     }
 
     private func handleDisconnect(_ reason: String) {
+        streaming = false
         stopStreaming()
         connection?.cancel()
         connection = nil
@@ -329,19 +584,28 @@ final class ConnectionManager: ObservableObject {
     }
 
     private func stopStreaming() {
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = nil
+        streaming = false
+        stopHeartbeat()
         capture.stop()
-        DispatchQueue.main.async { self.level = 0 }
+        DispatchQueue.main.async {
+            self.level = 0
+            self.isTalking = false
+        }
     }
 
+    /// 断开后退避重试（1、2、4、8、8 秒），最多 5 次；实在连不上就停下，
+    /// 显示“已断开，点按重连”，等用户手动点重连。未配对过的不自动重连。
     private func scheduleReconnect() {
         guard !manuallyStopped else { return }
         guard PeerStore.loadToken() != nil else { return }
+        guard reconnectAttempt < maxReconnectAttempts else {
+            update(.failed, "已断开，点按重连")
+            return
+        }
 
         reconnectAttempt += 1
         let delay = min(pow(2.0, Double(reconnectAttempt - 1)), 8.0)
-        update(.connecting, "\(Int(delay)) 秒后自动重连（第 \(reconnectAttempt) 次）")
+        update(.connecting, "\(Int(delay)) 秒后自动重连（第 \(reconnectAttempt) 次，共 \(maxReconnectAttempts) 次）")
 
         reconnectWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
